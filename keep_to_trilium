@@ -1,0 +1,308 @@
+import sys
+import json
+import shutil
+from pathlib import Path
+from datetime import datetime, timezone
+import re
+import unicodedata
+import argparse
+from zipfile import ZipFile, ZIP_DEFLATED
+
+# Optional deps
+try:
+    from bs4 import BeautifulSoup  # type: ignore
+except Exception:
+    BeautifulSoup = None  # type: ignore
+
+try:
+    from markdownify import markdownify as md_convert  # type: ignore
+except Exception:
+    md_convert = None  # type: ignore
+
+CYR_MAP = {
+    'А':'A','Б':'B','В':'V','Г':'G','Д':'D','Е':'E','Ё':'E','Ж':'Zh','З':'Z','И':'I','Й':'I','К':'K','Л':'L','М':'M','Н':'N','О':'O','П':'P','Р':'R','С':'S','Т':'T','У':'U','Ф':'F','Х':'Kh','Ц':'Ts','Ч':'Ch','Ш':'Sh','Щ':'Shch','Ы':'Y','Э':'E','Ю':'Yu','Я':'Ya',
+    'Ь':'','Ъ':'',
+}
+CYR_MAP.update({k.lower(): v.lower() for k, v in CYR_MAP.items()})
+
+def translit_ascii(s: str) -> str:
+    out = []
+    for ch in s:
+        out.append(CYR_MAP.get(ch, ch))
+    s = ''.join(out)
+    s = unicodedata.normalize('NFKD', s)
+    s = s.encode('ascii', 'ignore').decode('ascii')
+    return s
+
+def slugify(text: str, ascii_only: bool = False, max_len: int = 80) -> str:
+    text = unicodedata.normalize('NFC', text or '').strip()
+    if ascii_only:
+        text = translit_ascii(text)
+    text = text.lower()
+    text = re.sub(r'[^\w\s-]', '', text, flags=re.U)
+    text = re.sub(r'[\s_-]+', '-', text, flags=re.U)
+    text = text.strip('-')
+    return (text or 'note')[:max_len]
+
+def nfc(path: Path) -> Path:
+    parts = [unicodedata.normalize('NFC', p) for p in path.parts]
+    return Path(*parts)
+
+def us_to_iso(us: int) -> str:
+    try:
+        dt = datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc)
+        return dt.isoformat().replace('+00:00', 'Z')
+    except Exception:
+        return ""
+
+def load_json(path: Path) -> dict:
+    try:
+        with path.open('r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def ensure_dir(p: Path) -> None:
+    nfc(p).mkdir(parents=True, exist_ok=True)
+
+def sanitize_html(html: str) -> str:
+    """Remove styles/scripts/heads and try to keep only content block."""
+    if not html:
+        return ""
+    if BeautifulSoup is None:
+        # crude strip for style/script/head
+        html = re.sub(r'(?is)<(script|style|head|meta|link|svg|noscript)[^>]*>.*?</\1>', '', html)
+        return html
+    soup = BeautifulSoup(html, 'html.parser')
+
+    # Drop junk tags
+    for t in soup(['script','style','head','meta','link','svg','noscript']):
+        t.decompose()
+
+    # Prefer content container if present
+    content = None
+    # common class names seen in Keep exports
+    candidates = ['note_content','content','note','main','entry','post']
+    for cls in candidates:
+        node = soup.find(class_=re.compile(cls, re.I))
+        if node:
+            content = node
+            break
+    # fallback to body
+    if content is None:
+        content = soup.body or soup
+
+    # Replace <br> with newline
+    for br in content.find_all('br'):
+        br.replace_with('\n')
+
+    # Unwrap purely structural div/span/section while keeping content
+    for tag in content.find_all(['div','span','section','article','header','footer','aside']):
+        tag.unwrap()
+
+    return str(content)
+
+def html_to_markdown(html: str) -> str:
+    html = sanitize_html(html)
+    if not html.strip():
+        return ""
+    if md_convert is not None:
+        try:
+            return md_convert(html, heading_style="ATX", bullets='-', strip=['a'])
+        except Exception:
+            pass
+    # Fallback: very basic conversion
+    text = html
+    # paragraphs
+    text = re.sub(r'(?is)</p\s*>', '\n\n', text)
+    # line breaks
+    text = re.sub(r'(?is)<br\s*/?>', '\n', text)
+    # strip remaining tags
+    text = re.sub(r'(?is)<[^>]+>', '', text)
+    # collapse excessive blank lines
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip() + '\n'
+
+def build_archive(root: Path, zip_path: Path):
+    with ZipFile(zip_path, 'w', compression=ZIP_DEFLATED, allowZip64=True) as z:
+        for p in root.rglob('*'):
+            if p.is_dir(): continue
+            if p.resolve() == zip_path.resolve(): continue
+            if p.name in ('.DS_Store', 'Thumbs.db'): continue
+            arcname = p.relative_to(root).as_posix()
+            z.write(p, arcname=arcname)
+
+def main(keep_dir: Path, out_dir: Path, ascii_only: bool, make_zip: bool, zip_out: Path|None, no_checklist: bool) -> None:
+    keep_dir = nfc(keep_dir)
+    out_dir = nfc(out_dir)
+    if not keep_dir.exists():
+        print(f"[!] Keep directory not found: {keep_dir}")
+        sys.exit(1)
+    ensure_dir(out_dir)
+
+    index_rows = []
+    html_missing = 0
+    json_files = sorted(keep_dir.glob('*.json'))
+
+    for jpath in json_files:
+        base = jpath.stem
+        hpath = keep_dir / f"{base}.html"
+        meta = load_json(jpath)
+
+        title = meta.get('title') or base
+        labels = []
+        for lbl in meta.get('labels', []):
+            if isinstance(lbl, dict) and isinstance(lbl.get('name'), str):
+                labels.append(lbl['name'])
+
+        created = us_to_iso(meta.get('createdTimestampUsec', 0))
+        updated = us_to_iso(meta.get('userEditedTimestampUsec', 0))
+        pinned = bool(meta.get('isPinned', False))
+        archived = bool(meta.get('isArchived', False))
+        color = meta.get('color', '')
+
+        html_content = ""
+        if hpath.exists():
+            try:
+                html_content = hpath.read_text(encoding='utf-8', errors='ignore')
+            except Exception:
+                html_content = ""
+        else:
+            html_missing += 1
+
+        # Prepare output paths
+        date_prefix = created[:10] if created else ""
+        fname_base = f"{date_prefix}--{slugify(title, ascii_only=ascii_only)}" if date_prefix else slugify(title, ascii_only=ascii_only)
+        note_dir = out_dir / fname_base
+        ensure_dir(note_dir)
+        attachments_dir = note_dir / "attachments"
+        ensure_dir(attachments_dir)
+
+        # Copy attachments referenced in JSON (if any)
+        copied_attachments = []
+        attachment_basenames = set()
+        for att in meta.get('attachments', []):
+            src_name = att.get('filePath') or att.get('fileName') or att.get('blobFileName')
+            if not src_name:
+                continue
+            src_path = keep_dir / src_name
+            if src_path.exists():
+                dst_path = attachments_dir / src_path.name
+                try:
+                    shutil.copy2(src_path, dst_path)
+                    copied_attachments.append(dst_path.name)
+                    attachment_basenames.add(src_path.name)
+                except Exception:
+                    pass
+
+        # If we have HTML, rewrite <img src> to local attachments when basenames match
+        if html_content and BeautifulSoup is not None:
+            try:
+                soup = BeautifulSoup(html_content, 'html.parser')
+                for img in soup.find_all('img'):
+                    src = img.get('src') or ''
+                    bn = Path(src).name
+                    if bn in attachment_basenames:
+                        img['src'] = f"attachments/{bn}"
+                html_content = str(soup)
+            except Exception:
+                pass
+
+        # Build Markdown body
+        md_body = html_to_markdown(html_content)
+
+        # If Keep JSON has listContent and user didn't disable checklists, append them (useful when HTML was empty or minimal)
+        if not no_checklist and isinstance(meta.get('listContent'), list) and meta['listContent']:
+            if md_body and not md_body.endswith('\n'):
+                md_body += '\n'
+            md_body += "\n".join(f"- [ {'x' if it.get('isChecked') else ' '} ] {it.get('text','')}" for it in meta['listContent'] if isinstance(it, dict))
+            md_body += '\n'
+
+        # If still empty, fall back to textContent
+        if not md_body.strip() and isinstance(meta.get('textContent'), str):
+            md_body = meta['textContent'].strip() + '\n'
+
+        md_path = note_dir / f"{fname_base}.md"
+        tags_line = " ".join(f"#{slugify(t, ascii_only=True)}" for t in labels) if labels else ""
+
+        meta_lines = []
+        if created:  meta_lines.append(f"created: {created}")
+        if updated:  meta_lines.append(f"updated: {updated}")
+        if pinned:   meta_lines.append("pinned: true")
+        if archived: meta_lines.append("archived: true")
+        if color:    meta_lines.append(f"keep_color: {color}")
+        if copied_attachments:
+            meta_lines.append("attachments:")
+            for fn in copied_attachments:
+                meta_lines.append(f"  - attachments/{fn}")
+
+        md_parts = []
+        md_parts.append(f"# {title}\n")
+        if tags_line:
+            md_parts.append(f"**Tags:** {tags_line}\n")
+        if meta_lines:
+            md_parts.append("<!--\n" + "\n".join(meta_lines) + "\n-->\n")
+        md_parts.append("\n---\n\n")
+        md_parts.append(md_body.strip() + "\n")
+
+        # If there were attachments but none are referenced in text, append a simple list
+        if copied_attachments:
+            missing_links = [fn for fn in copied_attachments if f"(attachments/{fn})" not in ''.join(md_parts)]
+            if missing_links:
+                md_parts.append("\n**Attachments:**\n")
+                for fn in missing_links:
+                    md_parts.append(f"- [{fn}](attachments/{fn})\n")
+
+        md = "\n".join(md_parts)
+        md_path.write_text(md, encoding='utf-8')
+
+        index_rows.append({
+            "file": str(md_path.relative_to(out_dir)),
+            "title": title,
+            "labels": ", ".join(labels),
+            "created": created,
+            "updated": updated,
+            "pinned": str(pinned),
+            "archived": str(archived),
+            "attachments_count": str(len(copied_attachments)),
+        })
+
+    # Write index CSV
+    import csv
+    csv_path = out_dir / "_index.csv"
+    with csv_path.open('w', encoding='utf-8', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=["file", "title", "labels", "created", "updated", "pinned", "archived", "attachments_count"])
+        w.writeheader()
+        for row in index_rows:
+            w.writerow(row)
+
+    print(f"[OK] Processed {len(json_files)} notes → {out_dir}")
+    if html_missing:
+        print(f"[!] {html_missing} notes had no .html; used text fallback.")
+    print(f"[i] Index: {csv_path}")
+
+    if make_zip:
+        if zip_out is None:
+            zip_out = out_dir.with_name(out_dir.name + "_keep_notes.zip")
+        else:
+            zip_out = Path(zip_out)
+        print(f"[i] Building ZIP: {zip_out}")
+        build_archive(out_dir, zip_out)
+        print(f"[OK] ZIP created: {zip_out}")
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('keep_dir')
+    ap.add_argument('out_dir')
+    ap.add_argument('--ascii', action='store_true', help='Transliterate filenames to ASCII (content stays UTF-8)')
+    ap.add_argument('--zip', action='store_true', help='Create keep_notes.zip (placed next to out_dir by default)')
+    ap.add_argument('--zip-out', default=None, help='Explicit path to resulting ZIP file')
+    ap.add_argument('--no-checklist', action='store_true', help='Do not append checklist items from listContent')
+    args = ap.parse_args()
+
+    main(Path(args.keep_dir).expanduser().resolve(),
+         Path(args.out_dir).expanduser().resolve(),
+         ascii_only=args.ascii,
+         make_zip=args.zip,
+         zip_out=Path(args.zip_out).expanduser().resolve() if args.zip_out else None,
+         no_checklist=args.no_checklist)
